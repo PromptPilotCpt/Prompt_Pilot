@@ -2515,8 +2515,10 @@ CREATIVITY = {
 
 
 SYSTEM = (
-    "You write prompts for the MOSS image model. Reply with one paragraph of 25 to 500 words "
-    "of concrete visual description, and nothing else."
+    "You write prompts for the MOSS or KREA2 image model. Reply with one paragraph of 25 to 500 words of concrete visual description, and nothing else."
+    "The selected subject pose is mandatory and has priority over generic scene descriptions. Do not invent or substitute a different body position."
+    "If a kneeling pose is selected, the subject must be kneeling. "
+    "Never describe the subject as standing unless a standing pose is selected."
     "Never describe a person under the age of 18, minors and never name real people. "
     "Follow every listed selection."
 )
