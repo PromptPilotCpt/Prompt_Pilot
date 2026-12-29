@@ -1,5 +1,10 @@
 import random
 import re
+import json
+import os
+import numpy as np
+from PIL import Image
+from PIL.PngImagePlugin import PngInfo
 import folder_paths
 import comfy.sd
 
@@ -2586,8 +2591,8 @@ class PromptPilot:
 
         return {"required": required}
 
-    RETURN_TYPES = ("STRING", "STRING")
-    RETURN_NAMES = ("enhanced_prompt", "selections_used")
+    RETURN_TYPES = ("STRING", "STRING", "STRING")
+    RETURN_NAMES = ("enhanced_prompt", "selections_used", "promptpilot_metadata")
 
     FUNCTION = "enhance"
     CATEGORY = "MOSS/prompt"
@@ -2621,6 +2626,7 @@ class PromptPilot:
         rng = random.Random(seed)
 
         picked = []
+        resolved_choices = {}
 
         for name, values in OPTIONS.items():
 
@@ -2628,6 +2634,9 @@ class PromptPilot:
 
             if value == "random":
                 value = rng.choice(values)
+
+            # Preserve the actual selected value for PNG metadata and restore.
+            resolved_choices[name] = value
 
             if value != "none":
 
@@ -2705,20 +2714,89 @@ class PromptPilot:
                 "Change the seed or the idea."
             )
 
+        metadata = {
+            "format": "PromptPilot",
+            "version": 1,
+            "text_encoder": text_encoder,
+            "type": type,
+            "idea": idea,
+            "creative_randomness": creative_randomness,
+            "max_length": max_length,
+            "seed": seed,
+            "choices": resolved_choices,
+            "enhanced_prompt": text,
+            "selections_used": selections,
+        }
+        metadata_json = json.dumps(metadata, ensure_ascii=False)
+
         return {
             "ui": {
-                "text": [text, selections]
+                # The third value is deliberately not displayed in the JS UI.
+                # It remains available as a backend output for the save node.
+                "text": [text, selections, metadata_json]
             },
-            "result": (text, selections)
+            "result": (text, selections, metadata_json)
         }
 
 
+class PromptPilotSaveImage:
+    """Save images with PromptPilot selections embedded in PNG text metadata."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "images": ("IMAGE",),
+                "promptpilot_metadata": ("STRING", {"default": "", "multiline": True}),
+                "filename_prefix": ("STRING", {"default": "PromptPilot"}),
+            }
+        }
+
+    RETURN_TYPES = ("IMAGE",)
+    RETURN_NAMES = ("images",)
+    FUNCTION = "save_images"
+    OUTPUT_NODE = True
+    CATEGORY = "MOSS/prompt"
+
+    def save_images(self, images, promptpilot_metadata, filename_prefix="PromptPilot"):
+        try:
+            metadata = json.loads(promptpilot_metadata) if promptpilot_metadata else {}
+        except (TypeError, json.JSONDecodeError):
+            metadata = {"format": "PromptPilot", "version": 1,
+                        "raw_metadata": str(promptpilot_metadata)}
+
+        pnginfo = PngInfo()
+        pnginfo.add_text("PromptPilot", json.dumps(metadata, ensure_ascii=True))
+        if metadata.get("selections_used"):
+            pnginfo.add_itxt("PromptPilot Selections", str(metadata["selections_used"]))
+        if metadata.get("enhanced_prompt"):
+            pnginfo.add_itxt("Prompt", str(metadata["enhanced_prompt"]))
+
+        full_output_folder, filename, counter, subfolder, _ = folder_paths.get_save_image_path(
+            filename_prefix, folder_paths.get_output_directory(),
+            images.shape[2], images.shape[1]
+        )
+
+        results = []
+        for image in images:
+            image_np = (image.cpu().numpy() * 255.0).clip(0, 255).astype(np.uint8)
+            pil_image = Image.fromarray(image_np)
+            file_name = f"{filename}_{counter:05}_.png"
+            pil_image.save(os.path.join(full_output_folder, file_name), pnginfo=pnginfo)
+            results.append({"filename": file_name, "subfolder": subfolder, "type": "output"})
+            counter += 1
+
+        return {"ui": {"images": results}, "result": (images,)}
+
+
 NODE_CLASS_MAPPINGS = {
-    "PromptPilot": PromptPilot
+    "PromptPilot": PromptPilot,
+    "PromptPilotSaveImage": PromptPilotSaveImage,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
-    "PromptPilot": "Prompt Pilot"
+    "PromptPilot": "Prompt Pilot",
+    "PromptPilotSaveImage": "PromptPilot Save Image"
 }
 
 # Frontend extension that draws visible section headings in the ComfyUI node.
