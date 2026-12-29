@@ -1,4 +1,5 @@
 import { app } from "../../scripts/app.js";
+import { api } from "../../scripts/api.js";
 
 const NODE_NAME = "PromptPilot";
 const NODE_WIDTH = 1180;
@@ -714,6 +715,9 @@ function makeControl(widget, node) {
 
     control.title = widget.name;
 
+    node.__PromptPilotControls ||= {};
+    node.__PromptPilotControls[widget.name] = control;
+
     if (!controlAlreadyAdded) {
         wrap.appendChild(control);
     }
@@ -810,6 +814,76 @@ function makeOutputPanel(title, key) {
         panel,
         area,
     };
+}
+
+/*
+ * Read PNG tEXt metadata written by PromptPilotSaveImage.
+ */
+function readPromptPilotPngMetadata(buffer) {
+    const bytes = new Uint8Array(buffer);
+    const signature = [137, 80, 78, 71, 13, 10, 26, 10];
+    if (bytes.length < 8 || !signature.every((v, i) => bytes[i] === v)) return null;
+
+    const decoder = new TextDecoder("latin1");
+    let offset = 8;
+    while (offset + 12 <= bytes.length) {
+        const length = (bytes[offset] << 24) | (bytes[offset + 1] << 16) |
+            (bytes[offset + 2] << 8) | bytes[offset + 3];
+        if (length < 0 || offset + 12 + length > bytes.length) break;
+        const type = decoder.decode(bytes.slice(offset + 4, offset + 8));
+        if (type === "tEXt") {
+            const data = bytes.slice(offset + 8, offset + 8 + length);
+            const zero = data.indexOf(0);
+            if (zero >= 0) {
+                const key = decoder.decode(data.slice(0, zero));
+                if (key === "PromptPilot") {
+                    const value = decoder.decode(data.slice(zero + 1));
+                    try { return JSON.parse(value); } catch (_) { return null; }
+                }
+            }
+        }
+        offset += 12 + length;
+        if (type === "IEND") break;
+    }
+    return null;
+}
+
+async function restorePromptPilotFromLoadImage(loadNode) {
+    const imageWidget = (loadNode.widgets || []).find(w => w.name === "image");
+    const fileName = imageWidget?.value;
+    if (!fileName || typeof fileName !== "string") return;
+
+    try {
+        const response = await api.fetchApi(`/view?filename=${encodeURIComponent(fileName)}&type=input`);
+        if (!response.ok) return;
+        const metadata = readPromptPilotPngMetadata(await response.arrayBuffer());
+        if (!metadata || metadata.format !== "PromptPilot") return;
+
+        const promptNode = (app.graph?._nodes || []).find(n => n.comfyClass === NODE_NAME);
+        if (!promptNode) return;
+
+        const values = {
+            text_encoder: metadata.text_encoder,
+            type: metadata.type,
+            idea: metadata.idea,
+            creative_randomness: metadata.creative_randomness,
+            max_length: metadata.max_length,
+            seed: metadata.seed,
+            ...(metadata.choices || {}),
+        };
+
+        for (const [name, value] of Object.entries(values)) {
+            if (value === undefined || value === null) continue;
+            const widget = (promptNode.widgets || []).find(w => w.name === name);
+            if (!widget) continue;
+            widgetValueChanged(widget, promptNode, value);
+            const control = promptNode.__PromptPilotControls?.[name];
+            if (control) control.value = String(value);
+        }
+        promptNode.setDirtyCanvas(true, true);
+    } catch (error) {
+        console.warn("PromptPilot: Could not restore PNG metadata.", error);
+    }
 }
 
 /*
@@ -1044,5 +1118,25 @@ app.registerExtension({
 
         node.setDirtyCanvas(true, true);
 
+    },
+});
+
+
+// Restore PromptPilot selections when a metadata-bearing PNG is selected in Load Image.
+app.registerExtension({
+    name: "PromptPilot.MetadataRestore",
+    nodeCreated(node) {
+        if (node.comfyClass !== "LoadImage" || node.__PromptPilotMetadataHooked) return;
+        node.__PromptPilotMetadataHooked = true;
+
+        const imageWidget = (node.widgets || []).find(w => w.name === "image");
+        if (!imageWidget) return;
+        const previousCallback = imageWidget.callback;
+        imageWidget.callback = function(value, ...args) {
+            if (typeof previousCallback === "function") previousCallback.call(this, value, ...args);
+            // Give ComfyUI time to update the selected image widget.
+            setTimeout(() => restorePromptPilotFromLoadImage(node), 100);
+        };
+        setTimeout(() => restorePromptPilotFromLoadImage(node), 300);
     },
 });
